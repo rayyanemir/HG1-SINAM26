@@ -25,20 +25,21 @@ Sistem tertanam dua node ESP32 yang mendeteksi tetesan dan genangan air di ruang
                                                             +-- ULN2003 -> Stepper (penutup)
 ```
 
-Diagram lengkap: `docs/HG1-arsitektur-aktual.drawio` (halaman "Arsitektur tanpa MQTT").
-
 ## Struktur Repository
-
-> Sesuaikan dengan struktur repo yang sebenarnya.
 
 ```
 .
-├── node-sensor/        # firmware ESP32 #1 (node sensor)
-├── node-mekanik/       # firmware ESP32 #2 (node mekanik)
-├── docs/               # laporan, spesifikasi, diagram, wiring
-├── logs/               # log serial hasil uji
+├── node-sensor/node-sensor.ino       # firmware ESP32 #1
+├── node-mekanik/node-mekanik.ino     # firmware ESP32 #2
 └── README.md
 ```
+
+## Versi Firmware
+
+| Node | Versi | Catatan |
+|---|---|---|
+| Sensor | [ISI] | [ISI] |
+| Mekanik | 1.1.0 | Stepper berhenti seketika saat PIR aktif; genangan diutamakan saat sensor tetesan error (TC-20); nama sensor error di LCD; log waktu `[T]` |
 
 ## Perangkat Keras
 
@@ -64,21 +65,20 @@ Pasang lewat Library Manager Arduino IDE:
 - LiquidCrystal I2C (Frank de Brabander)
 - ESP32Servo
 - AccelStepper
+- PubSubClient (diperlukan untuk kompilasi node mekanik walau MQTT tidak dipakai)
 
 Board: ESP32 (kode kompatibel core 2.x dan 3.x).
 
-## Cara Menjalankan (Reproduksi)
+## Cara Build dan Menjalankan
 
-1. Upload firmware **node sensor**, buka Serial Monitor, catat MAC address-nya.
-2. Di `node-mekanik`, isi MAC node sensor:
-   ```cpp
-   uint8_t NS_MAC[6] = {0x88, 0x57, 0x21, 0x95, 0x30, 0xB4}; // ganti dengan MAC NS Anda
-   ```
-3. Pastikan `PMK_KEY` dan `LMK_KEY` (masing-masing tepat 16 karakter) **sama** di kedua node.
-4. Pastikan kedua node memakai channel ESP-NOW yang sama (default: channel 1, `ESPNOW_FALLBACK_CHANNEL`).
-5. Geser penutup ke **posisi home (terbuka)** secara manual, lalu nyalakan node mekanik. Tanpa limit switch, posisi 0 di kode diasumsikan sama dengan posisi fisik.
-6. Tunggu PIR selesai pemanasan sebelum menguji.
-7. Pantau log lewat Serial Monitor (115200 baud) di kedua node.
+Di Arduino IDE: pasang paket board **esp32 (Espressif Systems)** versi [ISI versi yang dipakai], pilih board [ISI], lalu pasang library di atas.
+
+1. Buka `node-sensor/node-sensor.ino`, upload ke ESP32 #1, buka Serial Monitor (115200), catat MAC address.
+2. Buka `node-mekanik/node-mekanik.ino`, isi `NS_MAC` dengan MAC tersebut.
+3. Pastikan `PMK_KEY`, `LMK_KEY` (tepat 16 karakter), dan channel (1) sama di kedua node.
+4. Geser penutup ke posisi home (terbuka), lalu upload atau nyalakan node mekanik.
+5. `WIFI_SSID` boleh dibiarkan bila MQTT tidak dipakai; setelah 15 s node mengunci ke channel 1.
+6. Tunggu PIR selesai pemanasan (30-60 s) sebelum menguji.
 
 ### Flag Konfigurasi (node mekanik)
 
@@ -128,10 +128,12 @@ Struktur `SensorPacket` (`packed`) wajib identik di kedua node. Lihat definisi d
 
 ## Keterbatasan yang Diketahui
 
+- Rentang valid water level sensor mencakup seluruh rentang ADC, sehingga sensor yang rusak atau tercabut tidak dapat dideteksi.
+- PIR tidak mendeteksi petugas yang diam.
+- Kunci ESP-NOW tertulis di repository (hanya untuk prototipe).
 - Limit switch belum dipasang; posisi stepper hanya hasil hitungan dan bisa tidak sinkron setelah reset.
 - Buzzer langsung ke GPIO tanpa transistor (hanya untuk prototipe).
 - Reset manual (latch) `FLOOD_ALERT` belum diimplementasikan.
 - Tidak ada pemantauan jarak jauh (publikasi MQTT dan dashboard tidak dipakai); status hanya tampil lokal.
 - Penghentian PIR hanya lewat perangkat lunak (tanpa pemutus daya motor secara perangkat keras).
 - Rentang valid water level sensor diubah menjadi >= 0 karena sensor membaca 0 saat kering.
-

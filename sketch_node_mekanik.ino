@@ -7,8 +7,9 @@
   - Menjalankan state machine (IDLE, DRIP_PROTECT, FLOOD_ALERT, SAFETY_OVERRIDE,
     FAIL_SAFE_SENSOR, COMM_LOST) dengan urutan prioritas sama seperti flowchart
   - Menggerakkan servo (flap), buzzer, LCD 16x2
-  - Mempublikasikan status ke MQTT (periodik 10 s dan saat state berubah)
-  - Stepper: dinonaktifkan dulu (USE_STEPPER 0). Ubah ke 1 bila stepper sudah dipasang.
+  - Kode publikasi MQTT ada, tetapi tidak dipakai pada pengujian prototipe
+  - Stepper aktif (USE_STEPPER 1)
+  - Log waktu berawalan [T] untuk P-08 sampai P-11
 
   Library (Library Manager):
   - LiquidCrystal I2C (Frank de Brabander)
@@ -27,6 +28,7 @@
 #define ESPNOW_FALLBACK_CHANNEL  1   // channel sementara jika belum terhubung ke AP Wi-Fi
 #define BUZZER_ACTIVE_LOW        0   
 #define COMM_LOST_GO_SAFE  1   
+#define FW_VERSION "1.1.0"
 #include <Arduino.h>
 
 //dipakai jika ingin menggunakan MQTT
@@ -116,6 +118,7 @@ volatile bool publishNow = false;
 volatile uint32_t lastHb = 0;
 volatile bool     rxDrip = false, rxFlood = false, rxErrRain = false, rxErrWater = false;
 volatile uint32_t rxSeq = 0;
+volatile uint32_t rxTrigMs = 0;          // saat flag tetesan/genangan pertama kali diterima (P-09)
 volatile uint16_t rxRainAdc = 0, rxWaterAdc = 0;
 volatile uint16_t rxRejRain = 0, rxRejWater = 0;
 
@@ -126,6 +129,11 @@ uint32_t commGoodSince = 0;
 
 // PIR
 uint32_t lastPirActive = 0;
+
+// pengukuran waktu
+uint32_t p09Start = 0;                   // 0 = tidak sedang mengukur
+uint32_t p10Start = 0;
+long     p09Pos = 0;
 
 // ======================= PERANGKAT =======================
 LiquidCrystal_I2C lcd(0x27, 16, 2);     // alamat bisa 0x3F, cek dengan I2C scanner
@@ -190,7 +198,10 @@ void coverRun() {
 #endif
   stepper.run();
 }
-void coverStop()       { stepper.moveTo(stepper.currentPosition()); }
+// setCurrentPosition() menolkan kecepatan sehingga motor berhenti seketika.
+// moveTo(currentPosition()) tidak cukup: AccelStepper masih melangkah saat deselerasi.
+void coverStop()       { stepper.setCurrentPosition(stepper.currentPosition()); }
+long coverPos()        { return stepper.currentPosition(); }
 bool coverBusy()       { return stepper.distanceToGo() != 0; }
 bool coverIs(bool c)   { return stepper.distanceToGo() == 0 && stepper.currentPosition() == (c ? STEPS_CLOSE : 0); }
 #else
@@ -201,6 +212,7 @@ void coverRun() {}
 void coverStop() {}
 bool coverBusy() { return false; }
 bool coverIs(bool) { return true; }
+long coverPos() { return 0; }
 #endif
 
 // ======================= AKTUATOR =======================
@@ -236,6 +248,7 @@ void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len)
   if (p.type == PKT_HEARTBEAT) {
     lastHb = millis();                  // timeout COMM_LOST dihitung khusus dari PKT_HEARTBEAT
   } else if (p.type == PKT_DATA) {
+    if ((p.dripActive && !rxDrip) || (p.floodActive && !rxFlood)) rxTrigMs = millis();
     rxSeq      = p.seq;
     rxDrip     = p.dripActive;
     rxFlood    = p.floodActive;
@@ -274,6 +287,8 @@ void espnowInit() {
 void updateHealth(uint32_t now) {
   // komunikasi: hilang bila tidak ada heartbeat > COMM_TIMEOUT_MS, pulih setelah stabil STABLE_MS
   if (now - lastHb > COMM_TIMEOUT_MS) {
+    if (commOk) Serial.printf("[T] P-08 comm_lost t=%lu sejak_heartbeat=%lu ms\n",
+                              (unsigned long)now, (unsigned long)(now - lastHb));
     commOk = false;
     commGoodSince = 0;
   } else if (!commOk) {
@@ -287,6 +302,8 @@ void updateHealth(uint32_t now) {
 // Urutan cek = urutan prioritas (tanpa PIR, PIR dicek terpisah)
 State computeState() {
   if (!commOk)   return ST_COMMLOST;
+  // ERR-04: genangan valid tetap diutamakan walau sensor tetesan error
+  if (rxFlood && !rxErrWater) return ST_FLOOD;
   if (!sensorOk) return ST_FAILSAFE;
   if (rxFlood)   return ST_FLOOD;
   if (rxDrip)    return ST_DRIP;
@@ -313,18 +330,40 @@ bool needMove(bool desiredClosed) {
   return !actuatorsAtTarget(desiredClosed) || actuatorsBusy();
 }
 
+const char* sensorErrName() {
+  if (rxErrRain && rxErrWater) return "RAIN+WATER";
+  if (rxErrRain) return "RAINDROP";
+  if (rxErrWater) return "WATER";
+  return "";
+}
+
+// Gambar ulang LCD bila state, status komunikasi, atau sensor error berubah
+void lcdUpdate() {
+  static int last = -1;
+  int errBits = (rxErrRain ? 1 : 0) | (rxErrWater ? 2 : 0);
+  int key = (int)state * 8 + errBits + (commOk ? 0 : 4);
+  if (key == last) return;
+  last = key;
+  if (errBits) Serial.printf("[SENSOR] error: %s\n", sensorErrName());
+
+  char err[17];
+  snprintf(err, sizeof(err), "ERR:%s", sensorErrName());
+  switch (state) {
+    case ST_IDLE:     lcdShow("HG1 LeakGuard",  "Status: AMAN");                      break;
+    case ST_DRIP:     lcdShow("TETESAN",        "Penutup: TUTUP");                    break;
+    case ST_FLOOD:    lcdShow("!! GENANGAN !!", errBits ? err : "Penutup: TUTUP");    break;
+    case ST_SAFETY:   lcdShow("PETUGAS DI JALUR",
+                              !commOk ? "STOP, LOST CONN" : errBits ? err : "Gerak DIHENTIKAN"); break;
+    case ST_FAILSAFE: lcdShow("ERROR SENSOR",   err);                                 break;
+    case ST_COMMLOST: lcdShow("LOST CONN",      "Node sensor off");                   break;
+  }
+}
+
 void enterState(State s) {
-  Serial.printf("[STATE] %s -> %s\n", STATE_NAME[state], STATE_NAME[s]);
+  Serial.printf("[STATE] t=%lu %s -> %s\n", (unsigned long)millis(), STATE_NAME[state], STATE_NAME[s]);
   state = s;
   gState = s;
-  switch (s) {
-    case ST_IDLE:     buzzer(false); lcdShow("HG1 LeakGuard",   "Status: AMAN");      break;
-    case ST_DRIP:     buzzer(false); lcdShow("TETESAN",         "Penutup: TUTUP");    break;
-    case ST_FLOOD:    buzzer(true);  lcdShow("!! GENANGAN !!",  "Penutup: TUTUP");    break;
-    case ST_SAFETY:   buzzer(true);  lcdShow("PETUGAS DI JALUR", "Gerak DIHENTIKAN"); break;
-    case ST_FAILSAFE: buzzer(true);  lcdShow("ERROR SENSOR",    "Posisi AMAN");       break;
-    case ST_COMMLOST: buzzer(true);  lcdShow("LOST CONN",       "Node sensor off");   break;
-  }
+  buzzer(s == ST_FLOOD || s == ST_SAFETY || s == ST_FAILSAFE || s == ST_COMMLOST);
   publishNow = true;
 }
 
@@ -414,6 +453,7 @@ void setup() {
     esp_wifi_set_channel(ESPNOW_FALLBACK_CHANNEL, WIFI_SECOND_CHAN_NONE);
     esp_wifi_set_promiscuous(false);
   }
+  Serial.printf("HG1 node mekanik FW %s\n", FW_VERSION);
   Serial.printf("MAC node mekanik: %s\n", WiFi.macAddress().c_str());
   Serial.printf("Channel WiFi: %d (node sensor harus memakai channel yang sama)\n", WiFi.channel());
 
@@ -422,6 +462,7 @@ void setup() {
 
   lastHb = millis();                    // masa tenggang sebelum heartbeat pertama
   enterState(ST_IDLE);
+  lcdUpdate();
   xTaskCreatePinnedToCore(netTask, "net", 8192, NULL, 1, NULL, 0);
 }
 
@@ -442,13 +483,45 @@ void loop() {
   State next = base;
   if (pirHold && needMove(desiredClosed)) next = ST_SAFETY;
 
-  if (next != state) enterState(next);
+  if (next != state) {
+    State prev = state;
+    enterState(next);
+    // P-09: mulai ukur saat keluar dari IDLE karena tetesan/genangan
+    if (prev == ST_IDLE && (next == ST_DRIP || next == ST_FLOOD)) {
+      p09Start = rxTrigMs;
+      p09Pos = coverPos();
+    }
+  }
 
   // 4. Aktuator
-  if (state == ST_SAFETY) actuatorsStop();
-  else setCoverTarget(desiredClosed);
+  if (state == ST_SAFETY) {
+    bool moving = actuatorsBusy();
+    uint32_t t0 = micros();
+    actuatorsStop();
+    // P-11 (bagian software): PIR terbaca sampai perintah gerak dibatalkan
+    if (moving) Serial.printf("[T] P-11 stop t=%lu durasi_sw=%lu us pos=%ld servo=%d\n",
+                              (unsigned long)millis(), (unsigned long)(micros() - t0),
+                              coverPos(), servoPos);
+    p09Start = 0;
+    p10Start = 0;                        // pengukuran terputus, jangan dipakai
+  } else {
+    // P-10: mulai saat target berubah dari terbuka ke tertutup
+    if (desiredClosed && servoTarget != SERVO_CLOSED_DEG && servoPos == SERVO_OPEN_DEG) p10Start = millis();
+    if (!desiredClosed) p10Start = 0;
+    setCoverTarget(desiredClosed);
+  }
   servoUpdate();
   coverRun();
+  lcdUpdate();
+
+  if (p09Start && coverPos() != p09Pos) {
+    Serial.printf("[T] P-09 mulai_gerak=%lu ms sejak paket diterima\n", (unsigned long)(millis() - p09Start));
+    p09Start = 0;
+  }
+  if (p10Start && actuatorsAtTarget(true)) {
+    Serial.printf("[T] P-10 durasi_tutup=%lu ms\n", (unsigned long)(millis() - p10Start));
+    p10Start = 0;
+  }
 
   delay(1);
 }
